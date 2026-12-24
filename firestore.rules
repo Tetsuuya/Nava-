@@ -1,8 +1,7 @@
 rules_version = '2';
 
 // "Signed in" here means Firebase's anonymous sign-in, which the app does by itself.
-// Nobody makes an account. It only gives each device an id, so that people can
-// change or take back their own lines and nobody else's.
+// Nobody makes an account. What gives access is the code of a note or an organization.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -10,69 +9,66 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // A class. Whoever knows the code can open it; classes cannot be listed.
-    match /classes/{code} {
-      function isOpen() {
-        return request.time < get(/databases/$(database)/documents/classes/$(code)).data.startedAt
-          + duration.value(12, 'h');
-      }
-      // The same person looks different in every class, and never shows their real id.
-      function me() {
-        return hashing.sha256(request.auth.uid + '|' + code).toHexString().lower();
-      }
-
-      allow get: if signedIn();
-      allow create: if signedIn()
-        && code.matches('^[a-z]+-[a-z]+-[0-9]{3}$')
-        && request.resource.data.keys().hasOnly(['title', 'startedAt'])
-        && request.resource.data.title is string
-        && request.resource.data.title.size() > 0
-        && request.resource.data.title.size() <= 80
-        && request.resource.data.startedAt == request.time;
-
-      match /people/{person} {
-        allow get: if signedIn() && person == me();
-        // Only used to count how many are here.
-        allow list: if signedIn();
-        allow create, update: if signedIn()
-          && person == me()
-          && request.resource.data.keys().hasOnly(['joined'])
-          && request.resource.data.joined == request.time
-          && isOpen();
-      }
-
-      // What one person shared in one minute of the class.
-      match /lines/{line} {
-        allow read: if signedIn();
-        allow create, update: if signedIn()
-          && request.resource.data.keys().hasOnly(['m', 't'])
-          && request.resource.data.m is int
-          && request.resource.data.m >= 0
-          && request.resource.data.m < 720
-          && line == me() + '_' + string(request.resource.data.m)
-          && request.resource.data.t is list
-          && request.resource.data.t.size() > 0
-          && request.resource.data.t.size() <= 12
-          && request.resource.data.t.join('').size() <= 3000
-          && isOpen();
-        // Taking your own lines back stays possible after the class.
-        allow delete: if signedIn() && line.matches('^' + me() + '_[0-9]+$');
-      }
-    }
-
-    // A note that has a four-word code. The id is worked out from the words and cannot be
-    // guessed or listed, so knowing it is what gives access. The contents are encrypted
-    // before they get here.
-    match /saved/{note} {
-      allow get, delete: if signedIn();
-      allow create, update: if signedIn()
-        && note.matches('^[0-9a-f]{64}$')
-        && request.resource.data.keys().hasOnly(['iv', 'data', 'saved'])
+    function isSealed() {
+      return request.resource.data.keys().hasOnly(['iv', 'data', 'saved'])
         && request.resource.data.saved == request.time
         && request.resource.data.iv is bytes
         && request.resource.data.iv.size() == 12
         && request.resource.data.data is bytes
         && request.resource.data.data.size() <= 900000;
+    }
+    function isId(id) {
+      return id.matches('^[0-9a-f]{64}$');
+    }
+
+    // An organization, and the notes everyone in it shares. The id is worked out from its
+    // code. Organizations cannot be listed, so knowing the code is what gives access.
+    match /orgs/{org} {
+      allow get: if signedIn();
+      allow create: if signedIn() && isId(org) && isSealed();
+
+      // The people in it. Nobody can change or remove somebody else's name.
+      match /members/{member} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && member.matches('^[0-9a-f]{16}$')
+          && isSealed()
+          && exists(/databases/$(database)/documents/orgs/$(org));
+      }
+
+      // Where people are, for as long as they share it. One small piece per person.
+      match /places/{member} {
+        allow read, delete: if signedIn();
+        allow create, update: if signedIn()
+          && member.matches('^[0-9a-f]{16}$')
+          && isSealed()
+          && request.resource.data.data.size() <= 1000
+          && exists(/databases/$(database)/documents/orgs/$(org));
+      }
+
+      match /notes/{note} {
+        allow read, delete: if signedIn();
+        allow create, update: if signedIn()
+          && note.matches('^[0-9a-f]{24}$')
+          && isSealed()
+          && exists(/databases/$(database)/documents/orgs/$(org));
+      }
+    }
+
+    // A person with a code, and all their own notes. The id is worked out from the code of 8
+    // digits. People cannot be listed, so knowing the code is what gives access. The contents
+    // are encrypted before they get here.
+    match /people/{person} {
+      allow get, delete: if signedIn();
+      allow create: if signedIn() && isId(person) && isSealed();
+
+      match /notes/{note} {
+        allow read, delete: if signedIn();
+        allow create, update: if signedIn()
+          && note.matches('^[0-9a-f]{24}$')
+          && isSealed()
+          && exists(/databases/$(database)/documents/people/$(person));
+      }
     }
 
     // Notes and profiles from the old version with accounts: only for their owner.

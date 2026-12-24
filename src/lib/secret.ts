@@ -1,10 +1,13 @@
-// Turns the four words of a note into the place where it is kept and the key that
-// unlocks it. The words themselves never leave the device, so a note cannot be read
-// by looking in the database, and lost words cannot be recovered.
+// Turns the code of a note into the place where it is kept and the key that unlocks it.
+// The code itself never leaves the device, so a lost one cannot be looked up. Codes are
+// short, though: whoever has a copy of the database could try them all. The many rounds
+// make that slow, not impossible.
 
 export interface Lock {
   id: string;
   key: CryptoKey;
+  /** For marks that only someone with the code can work out. */
+  marker: CryptoKey;
 }
 
 export interface Sealed {
@@ -32,8 +35,19 @@ export async function lockFor(code: string): Promise<Lock> {
     'encrypt',
     'decrypt',
   ]);
-  return { id: hex(bits.slice(0, 32)), key };
+  const marker = await crypto.subtle.importKey(
+    'raw',
+    bits.slice(32),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  return { id: hex(bits.slice(0, 32)), key, marker };
 }
+
+/** The same text gives the same mark, and the mark does not give away the text or the code. */
+export const markOf = async (lock: Lock, text: string) =>
+  hex(await crypto.subtle.sign('HMAC', lock.marker, bytes(text)));
 
 export async function seal(lock: Lock, value: unknown): Promise<Sealed> {
   const iv = crypto.getRandomValues(new Uint8Array(12));

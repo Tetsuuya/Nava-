@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && vite build --ssr src/prerender.tsx --outDir dist/.server && node scripts/prerender.js",
     "start": "vite preview",
     "lint": "eslint .",
     "preview": "vite preview",
@@ -13,14 +13,26 @@
     "test": "node --test tests/lib.test.ts"
   },
   "dependencies": {
-    "@fontsource-variable/red-hat-display": "^5.3.1",
-    "@fontsource-variable/red-hat-text": "^5.3.1",
+    "@fontsource-variable/nunito-sans": "^5.3.1",
+    "@fontsource/bagel-fat-one": "^5.3.1",
+    "@fontsource/patrick-hand": "^5.3.1",
     "@tailwindcss/vite": "^4.1.11",
+    "@tiptap/core": "^3.35.3",
+    "@tiptap/extension-collaboration": "^3.35.3",
+    "@tiptap/extension-list": "^3.35.3",
+    "@tiptap/extension-table": "^3.35.3",
+    "@tiptap/pm": "^3.35.3",
+    "@tiptap/react": "^3.35.3",
+    "@tiptap/starter-kit": "^3.35.3",
+    "@tiptap/y-tiptap": "^3.3.3",
     "firebase": "^12.1.0",
+    "maplibre-gl": "^6.23.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "tailwindcss": "^4.1.11",
-    "uqr": "^0.1.3"
+    "uqr": "^0.1.3",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
   },
   "devDependencies": {
     "@eslint/js": "^9.30.1",

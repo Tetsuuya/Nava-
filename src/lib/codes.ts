@@ -1,46 +1,29 @@
-import { WORDS } from './words.ts';
+const DIGITS = 8;
 
-export type Code = { kind: 'note' | 'class'; code: string };
+/** The parts of Nava. Each one is a page of its own. */
+export type Place = 'note' | 'org';
 
-const byStart = new Map(WORDS.map((word) => [word.slice(0, 4), word]));
+export const pageOf = (place: Place) => `${import.meta.env.BASE_URL}${place}/`;
 
-/** A fair random number below `max` (a plain remainder would favour small numbers). */
-function below(max: number): number {
-  const limit = Math.floor(2 ** 32 / max) * max;
-  const box = new Uint32Array(1);
-  do crypto.getRandomValues(box);
-  while (box[0] >= limit);
-  return box[0] % max;
+/** Fair random digits (a remainder of a whole byte would favour the small ones). */
+export function newCode(): string {
+  let out = '';
+  while (out.length < DIGITS) {
+    const [byte] = crypto.getRandomValues(new Uint8Array(1));
+    if (byte < 250) out += byte % 10;
+  }
+  return out;
 }
 
-const word = () => WORDS[below(WORDS.length)];
-
-/** Four words. They are the only lock on a note, so they have to be hard to guess. */
-export const newNoteCode = () => [word(), word(), word(), word()].join('-');
-
-/** Two words and a number: short enough to write on a board. */
-export const newClassCode = () => [word(), word(), 100 + below(900)].join('-');
-
-/** Accepts capitals, spaces, dashes, a pasted class link, and words cut to four letters. */
-export function readCode(input: string): Code | null {
-  const link = input.match(/[?&]c=([^&#\s]+)/);
-  const parts = (link ? decodeURIComponent(link[1]) : input)
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-
-  const number = /^\d{3}$/.test(parts.at(-1) ?? '') ? parts.pop() : undefined;
-  const words = parts.map((part) => {
-    const match = byStart.get(part.slice(0, 4));
-    return match && match.startsWith(part) ? match : undefined;
-  });
-  if (words.includes(undefined)) return null;
-
-  if (number && words.length === 2) return { kind: 'class', code: [...words, number].join('-') };
-  if (!number && words.length === 4) return { kind: 'note', code: words.join('-') };
-  return null;
+/** Accepts spaces and dashes anywhere, and a pasted link. */
+export function readCode(input: string): string | null {
+  const link = input.match(/[?&#]c=([^&#\s]+)/);
+  const code = (link ? link[1] : input).normalize('NFKC').replace(/[\s.\-–—]+/g, '');
+  return /^[0-9]+$/.test(code) && code.length === DIGITS ? code : null;
 }
 
-export const spoken = (code: string) => code.replaceAll('-', ' ');
+/** In two groups, the way people read numbers out: 4827 1936. */
+export const spoken = (code: string) => `${code.slice(0, DIGITS / 2)} ${code.slice(DIGITS / 2)}`;
 
-export const classLink = (code: string) => `${location.origin}${location.pathname}?c=${code}`;
+/** What comes after a # is not sent to the server, so the code stays out of its logs. */
+export const linkTo = (place: Place, code: string) => `${location.origin}${pageOf(place)}#c=${code}`;

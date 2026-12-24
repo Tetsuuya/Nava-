@@ -1,5 +1,5 @@
-// Everything that talks to Firebase. It is loaded only when someone opens a class
-// or asks for a code, so that writing starts straight away.
+// Everything that talks to Firebase. It is loaded only when someone uses a code, so that
+// writing starts straight away.
 
 import { initializeApp } from 'firebase/app';
 import {
@@ -17,23 +17,19 @@ import {
   connectFirestoreEmulator,
   deleteDoc,
   doc,
-  getCount,
   getDoc,
   getDocs,
   getFirestore,
   limit,
+  onSnapshot,
   query,
   runTransaction,
-  serverTimestamp,
   setDoc,
+  serverTimestamp,
   Timestamp,
   where,
-} from 'firebase/firestore/lite';
-import type { DocumentData } from 'firebase/firestore/lite';
-import { newClassCode } from './codes.ts';
-import { MINUTE } from './note.ts';
-import type { Room, Said } from './room.ts';
-import { hex } from './secret.ts';
+} from 'firebase/firestore';
+import type { DocumentData, DocumentReference } from 'firebase/firestore';
 import type { Sealed } from './secret.ts';
 
 // `npm run dev:local` uses the emulators and never touches the real project.
@@ -56,18 +52,22 @@ if (local) {
   connectFirestoreEmulator(db, '127.0.0.1', 8080);
 }
 
-let signingIn: Promise<string> | null = null;
+let signingIn: Promise<unknown> | null = null;
 
 /** Gives this device an id, without the person having to do anything. */
-function me(): Promise<string> {
-  signingIn ??= (async () => {
-    await auth.authStateReady();
-    return (auth.currentUser ?? (await signInAnonymously(auth)).user).uid;
-  })().catch((error) => {
-    signingIn = null;
-    throw error;
-  });
-  return signingIn;
+async function ready() {
+  // Firebase would wait for the internet to come back. The person has to hear about it now.
+  if (!navigator.onLine) throw Object.assign(new Error('Offline'), { code: 'unavailable' });
+  signingIn ??= auth
+    .authStateReady()
+    .then(async () => {
+      if (!auth.currentUser) await signInAnonymously(auth);
+    })
+    .catch((error) => {
+      signingIn = null;
+      throw error;
+    });
+  await signingIn;
 }
 
 export async function forgetDevice() {
@@ -75,91 +75,15 @@ export async function forgetDevice() {
   await signOut(auth);
 }
 
-// ---- Classes ----
-
-export interface FoundClass {
-  code: string;
-  title: string;
-  startedAt: number;
-}
-
-export async function findClass(code: string): Promise<FoundClass | null> {
-  await me();
-  const found = await getDoc(doc(db, 'classes', code));
-  if (!found.exists()) return null;
-  const { title, startedAt } = found.data();
-  return { code, title: String(title), startedAt: (startedAt as Timestamp).toMillis() };
-}
-
-export async function startClass(title: string): Promise<FoundClass> {
-  await me();
-  for (let tries = 0; ; tries++) {
-    const code = newClassCode();
-    try {
-      await setDoc(doc(db, 'classes', code), { title, startedAt: serverTimestamp() });
-    } catch (error) {
-      // An existing class cannot be overwritten, so this may only be a used code.
-      if (tries < 3 && (await findClass(code).catch(() => null))) continue;
-      throw error;
-    }
-    const made = await findClass(code);
-    if (made) return made;
-  }
-}
-
-/** Lines come from at most this many people at a time. More would mostly be repeats. */
-const MOST_PEOPLE = 25;
-
-/** With `live` off you can still read what the class wrote, but not add to it. */
-export async function enterClass(code: string, live: boolean): Promise<Room> {
-  const uid = await me();
-  const id = hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${uid}|${code}`)));
-  const people = collection(db, 'classes', code, 'people');
-  const lines = collection(db, 'classes', code, 'lines');
-
-  let ahead = 0;
-  if (live) {
-    const mine = doc(people, id);
-    const before = Date.now();
-    await setDoc(mine, { joined: serverTimestamp() });
-    const middle = (before + Date.now()) / 2;
-    const joined = (await getDoc(mine)).data()?.joined as Timestamp | undefined;
-    if (joined) ahead = joined.toMillis() - middle;
-  }
-
-  return {
-    every: MINUTE / 2,
-    now: () => Date.now() + ahead,
-    people: async () => (await getCount(people)).data().count,
-    post: async (minute, text) => {
-      const line = doc(lines, `${id}_${minute}`);
-      if (text.length) await setDoc(line, { m: minute, t: text });
-      else await deleteDoc(line);
-    },
-    counts: (minutes) =>
-      Promise.all(
-        minutes.map(async (m) => (await getCount(query(lines, where('m', '==', m)))).data().count),
-      ),
-    said: async (minutes) => {
-      const found = await getDocs(query(lines, where('m', 'in', minutes), limit(MOST_PEOPLE)));
-      return found.docs.flatMap((line): Said[] => {
-        const [who] = line.id.split('_');
-        const text: unknown[] = Array.isArray(line.data().t) ? line.data().t : [];
-        if (who === id) return [];
-        return text
-          .filter((t) => typeof t === 'string')
-          .map((t, i) => ({ id: `${line.id}_${i}`, who, text: t }));
-      });
-    },
-  };
-}
-
-// ---- Notes that have a code ----
-
 /** The most that fits in one place in the database, and what the rules allow. */
 const MOST_BYTES = 900_000;
 
-const noteAt = (id: string) => doc(db, 'saved', id);
+const personAt = (id: string) => doc(db, 'people', id);
+const myNoteAt = (person: string, id: string) => doc(db, 'people', person, 'notes', id);
+const orgAt = (id: string) => doc(db, 'orgs', id);
+const memberAt = (org: string, id: string) => doc(db, 'orgs', org, 'members', id);
+const placeAt = (org: string, id: string) => doc(db, 'orgs', org, 'places', id);
+const orgNoteAt = (org: string, id: string) => doc(db, 'orgs', org, 'notes', id);
 
 function toData({ iv, data }: Sealed) {
   if (data.length > MOST_BYTES) throw Object.assign(new Error('Too long'), { code: 'too-long' });
@@ -170,55 +94,148 @@ const toSealed = (data: DocumentData): Sealed => ({
   data: (data.data as Bytes).toUint8Array(),
 });
 
-export async function readNote(id: string): Promise<Sealed | null> {
-  await me();
-  const found = await getDoc(noteAt(id));
+async function read(place: DocumentReference): Promise<Sealed | null> {
+  await ready();
+  // One hiccup of the connection is no reason to say that somebody is offline.
+  const found = await getDoc(place).catch(() => getDoc(place));
   return found.exists() ? toSealed(found.data()) : null;
 }
 
-export async function saveNote(id: string, sealed: Sealed) {
-  await me();
-  await setDoc(noteAt(id), toData(sealed));
-}
-
-/**
- * Changes a saved note without losing what another device saved in the meantime: `change`
- * gets the newest version, and is asked again if that was overtaken. When it returns null
- * nothing is written. Resolves with false when the note is no longer there.
- */
-export async function changeNote(
-  id: string,
-  change: (now: Sealed) => Promise<Sealed | null>,
-): Promise<boolean> {
-  await me();
+/** People and organizations share their codes, so one box can open both. */
+async function add(place: DocumentReference, id: string, sealed: Sealed): Promise<boolean> {
+  await ready();
   return runTransaction(db, async (transaction) => {
-    const found = await transaction.get(noteAt(id));
-    if (!found.exists()) return false;
-    const next = await change(toSealed(found.data()));
-    if (next) transaction.set(noteAt(id), toData(next));
+    const taken = await Promise.all([personAt(id), orgAt(id)].map((at) => transaction.get(at)));
+    if (taken.some((at) => at.exists())) return false;
+    transaction.set(place, toData(sealed));
     return true;
   });
 }
 
-export async function removeNote(id: string) {
-  await me();
-  await deleteDoc(noteAt(id));
+type Change = (now: Sealed | null) => Promise<Sealed>;
+
+/**
+ * Changes a note without losing what another device saved in the meantime: `change` gets the
+ * newest version, or null when there is none, and is asked again if that was overtaken.
+ */
+async function changeAt(place: DocumentReference, change: Change) {
+  await ready();
+  await runTransaction(db, async (transaction) => {
+    const found = await transaction.get(place);
+    transaction.set(place, toData(await change(found.exists() ? toSealed(found.data()) : null)));
+  });
+}
+
+// ---- Your own notes ----
+
+/** Somebody with a code. There is nothing in it, it only says that the code is taken. */
+export const readPerson = (id: string) => read(personAt(id));
+/** Resolves with false when somebody else, or an organization, happens to have the same code. */
+export const addPerson = (id: string, sealed: Sealed) => add(personAt(id), id, sealed);
+
+/** Tells about every note that was saved after `since`, and then about every change as it happens. */
+export function watchMyNotes(
+  person: string,
+  since: number,
+  onChange: (changes: { id: string; sealed: Sealed; saved: number }[]) => void,
+  onError: (error: unknown) => void,
+): () => void {
+  return onSnapshot(
+    query(collection(db, 'people', person, 'notes'), where('saved', '>', Timestamp.fromMillis(since))),
+    (found) => {
+      if (found.metadata.fromCache && found.empty) return;
+      onChange(
+        found
+          .docChanges()
+          .filter(({ type }) => type !== 'removed')
+          .map(({ doc }) => ({
+            id: doc.id,
+            sealed: toSealed(doc.data()),
+            saved: (doc.data().saved as Timestamp).toMillis(),
+          })),
+      );
+    },
+    onError,
+  );
+}
+
+export const changeMyNote = (person: string, id: string, change: Change) => changeAt(myNoteAt(person, id), change);
+export const removeMyNote = (person: string, id: string) => deleteDoc(myNoteAt(person, id));
+
+/** Everything behind a code. The person goes first: after that nothing can be added any more. */
+export async function removePerson(person: string) {
+  await ready();
+  await deleteDoc(personAt(person));
+  const { docs } = await getDocs(collection(db, 'people', person, 'notes'));
+  await Promise.all(docs.map(({ ref }) => deleteDoc(ref)));
+}
+
+// ---- Organizations ----
+
+export const readOrg = (id: string) => read(orgAt(id));
+export const addOrg = (id: string, sealed: Sealed) => add(orgAt(id), id, sealed);
+
+/** Adds a person. When there is one already, nothing changes and that one is given back. */
+export async function addMember(org: string, id: string, sealed: Sealed): Promise<Sealed | null> {
+  await ready();
+  return runTransaction(db, async (transaction) => {
+    const found = await transaction.get(memberAt(org, id));
+    if (found.exists()) return toSealed(found.data());
+    transaction.set(memberAt(org, id), toData(sealed));
+    return null;
+  });
+}
+
+/** Tells about everything that is there, and then about every change as it happens. */
+export function watchOrg(
+  org: string,
+  what: 'notes' | 'members' | 'places',
+  most: number,
+  onChange: (changes: { id: string; sealed: Sealed | null }[]) => void,
+  onError: (error: unknown) => void,
+): () => void {
+  return onSnapshot(
+    query(collection(db, 'orgs', org, what), limit(most)),
+    (found) => {
+      if (found.metadata.fromCache && found.empty) return;
+      onChange(
+        found.docChanges().map(({ type, doc }) => ({
+          id: doc.id,
+          sealed: type === 'removed' ? null : toSealed(doc.data()),
+        })),
+      );
+    },
+    onError,
+  );
+}
+
+export const changeOrgNote = (org: string, id: string, change: Change) => changeAt(orgNoteAt(org, id), change);
+
+export async function removeOrgNote(org: string, id: string) {
+  await ready();
+  await deleteDoc(orgNoteAt(org, id));
+}
+
+/** Says where somebody is, or with null that this is nobody's business any more. */
+export async function putPlace(org: string, id: string, sealed: Sealed | null) {
+  if (sealed) await setDoc(placeAt(org, id), toData(sealed));
+  else await deleteDoc(placeAt(org, id));
 }
 
 /** Why something did not work, in words the person can act on. */
 export function explain(error: unknown): string {
   const code = String((error as { code?: unknown })?.code ?? '');
-  if (code === 'too-long') return 'This note is too long for a code. Split it into two notes.';
+  if (code === 'too-long') return 'This note is too long to save online. Split it into two notes.';
   if (/resource-exhausted|quota/.test(code)) {
-    return 'Nava has been used so much today that its online part is full. Your notes are safe on this device. Please try again tomorrow.';
+    return 'Nava has been used so much today that its online part is full. What you wrote is safe on this device. Please try again tomorrow.';
   }
   if (!navigator.onLine || /unavailable|network|deadline/.test(code)) {
-    return "You're offline. Your notes are safe on this device.";
+    return 'You’re offline. What you wrote is safe on this device.';
   }
   if (/permission-denied|operation-not-allowed|admin-restricted|configuration-not-found/.test(code)) {
     console.error('Nava: check the Firebase steps in README.md (rules and anonymous sign-in).', error);
-    return "Nava's online part isn't available right now. Your notes are safe on this device.";
+    return 'Nava’s online part isn’t available right now. What you wrote is safe on this device.';
   }
   console.error(error);
-  return 'That didn’t work. Your notes are safe on this device. Please try again.';
+  return 'That didn’t work. What you wrote is safe on this device. Please try again.';
 }

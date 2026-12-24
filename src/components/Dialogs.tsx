@@ -1,23 +1,22 @@
-import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { encode } from 'uqr';
-import { classLink, spoken } from '../lib/codes.ts';
+import { useAttempt } from '../hooks.ts';
+import type { Attempt } from '../lib/attempt.ts';
+import { linkTo, spoken } from '../lib/codes.ts';
 import { copy } from '../lib/copy.ts';
-import { KEEP_DELETED, previewOf, titleOf } from '../lib/note.ts';
+import { titleOf } from '../lib/note.ts';
 import type { Note } from '../lib/note.ts';
-import { CodeForm } from './CodeForm.tsx';
-
-/** Resolves with a message when it did not work. */
-type Attempt = () => Promise<string | null>;
+import { hasShareMenu, openShareMenu, shareLinks } from '../lib/share.ts';
 
 interface DialogProps {
   title: string;
-  look?: 'card' | 'side' | 'board';
+  look?: 'card' | 'board';
   onClose(): void;
   children: ReactNode;
 }
 
-function Dialog({ title, look = 'card', onClose, children }: DialogProps) {
+export function Dialog({ title, look = 'card', onClose, children }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (!ref.current?.open) ref.current?.showModal();
@@ -45,42 +44,80 @@ function Dialog({ title, look = 'card', onClose, children }: DialogProps) {
 
 function CopyButton({ text, label, className }: { text: string; label: string; className: string }) {
   const [state, setState] = useState<'idle' | 'done' | 'failed'>('idle');
+  const news = { idle: '', done: 'Copied', failed: 'Couldn’t copy' }[state];
   return (
-    <button
-      type="button"
-      className={className}
-      onClick={() =>
-        copy(text).then(
-          () => setState('done'),
-          () => setState('failed'),
-        )
-      }
-    >
-      <span role="status">
-        {state === 'done' ? 'Copied' : state === 'failed' ? 'Couldn’t copy' : label}
+    <>
+      <button
+        type="button"
+        className={className}
+        onClick={() =>
+          copy(text).then(
+            () => setState('done'),
+            () => setState('failed'),
+          )
+        }
+      >
+        {news || label}
+      </button>
+      <span className="sr-only" role="status">
+        {news}
       </span>
-    </button>
+    </>
   );
 }
 
-/** Phones have their own way to send something to other people. */
-const CAN_SEND = matchMedia('(pointer: coarse)').matches && 'share' in navigator;
-
-function SendLink({ title, link }: { title: string; link: string }) {
-  if (!CAN_SEND) return <CopyButton className="chip" text={link} label="Copy the link" />;
+/** A QR code. */
+function Square({ link, label }: { link: string; label: string }) {
+  const { data, size } = encode(link, { border: 2 });
+  const path = data
+    .flatMap((row, y) => row.map((on, x) => (on ? `M${x} ${y}h1v1h-1z` : '')))
+    .join('');
   return (
-    <button
-      type="button"
-      className="chip"
-      onClick={() => navigator.share({ title, url: link }).catch(() => undefined)}
-    >
-      Send the link
-    </button>
+    <svg className="square" viewBox={`0 0 ${size} ${size}`} role="img" aria-label={label}>
+      <path d={path} shapeRendering="crispEdges" />
+    </svg>
+  );
+}
+
+interface SendProps {
+  code: string;
+  link: string;
+  title: string;
+  /** What the link is, for the people who get it. */
+  text: string;
+}
+
+/** Every way to give a code to somebody else. */
+function Send({ code, link, title, text }: SendProps) {
+  return (
+    <div className="send">
+      <div className="pair">
+        <CopyButton className="chip" text={spoken(code)} label="Copy the code" />
+        {hasShareMenu() ? (
+          <button type="button" className="chip" onClick={() => openShareMenu({ title, text, url: link })}>
+            Share
+          </button>
+        ) : (
+          <CopyButton className="chip" text={link} label="Copy the link" />
+        )}
+      </div>
+      <p>
+        Or send it with{' '}
+        {shareLinks(title, text, link).map(([app, href], i, all) => (
+          <Fragment key={app}>
+            {i > 0 && (i === all.length - 1 ? ' or ' : ', ')}
+            <a className="link" href={href} target="_blank" rel="noreferrer">
+              {app}
+            </a>
+          </Fragment>
+        ))}
+      </p>
+    </div>
   );
 }
 
 /** Asks once more before something that cannot be undone. */
-function Ask({ label, children }: { label: string; children: ReactNode }) {
+export function Ask({ label, children }: { label: string; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   // The link that opened this is gone now, and on a small screen this part is out of sight.
   useEffect(() => ref.current?.focus(), []);
@@ -91,150 +128,10 @@ function Ask({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** Runs one thing at a time, and remembers what went wrong. */
-function useAttempt() {
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  const attempt = async (action: Attempt) => {
-    if (busy) return;
-    setBusy(true);
-    setProblem(null);
-    setProblem(await action());
-    setBusy(false);
-  };
-  return { busy, problem, attempt };
-}
-
-// ---- Classes ----
-
-function ShareChoice({ share, onChange }: { share: boolean; onChange(share: boolean): void }) {
-  return (
-    <label className="choice">
-      <input type="checkbox" checked={share} onChange={(event) => onChange(event.target.checked)} />
-      <span>
-        <b>Let the class see my lines</b>
-        Your name is never shown. You can keep any line private, or stop sharing at any time.
-      </span>
-    </label>
-  );
-}
-
-interface StartProps {
-  onStart(title: string, share: boolean): Promise<string | null>;
-  onClose(): void;
-}
-
-export function StartDialog({ onStart, onClose }: StartProps) {
-  const [title, setTitle] = useState('');
-  const [share, setShare] = useState(true);
-  const { busy, problem, attempt } = useAttempt();
-
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    attempt(() => onStart(title.trim() || 'Class', share));
-  }
-
-  return (
-    <Dialog title="Start a class" onClose={onClose}>
-      <form className="stack" onSubmit={submit}>
-        <div className="field">
-          <label htmlFor="class-title">What is it called?</label>
-          <input
-            id="class-title"
-            value={title}
-            maxLength={80}
-            onChange={(event) => setTitle(event.target.value)}
-            placeholder="Astronomy"
-            autoComplete="off"
-          />
-        </div>
-        <ShareChoice share={share} onChange={setShare} />
-        <button type="submit" className="btn">
-          {busy ? 'Starting…' : 'Start and get the code'}
-        </button>
-        <p role="alert">{problem}</p>
-      </form>
-    </Dialog>
-  );
-}
-
-interface JoinProps {
-  title: string;
-  onJoin(share: boolean): void;
-  onClose(): void;
-}
-
-export function JoinDialog({ title, onJoin, onClose }: JoinProps) {
-  const [share, setShare] = useState(true);
-  return (
-    <Dialog title={`Join ${title}`} onClose={onClose}>
-      <form
-        className="stack"
-        onSubmit={(event) => {
-          event.preventDefault();
-          onJoin(share);
-        }}
-      >
-        <p>You write your own notes. When you miss something, you can see what the others wrote that minute.</p>
-        <ShareChoice share={share} onChange={setShare} />
-        <button type="submit" className="btn" autoFocus>
-          Join the class
-        </button>
-      </form>
-    </Dialog>
-  );
-}
-
-interface BoardProps {
-  title: string;
-  code: string;
-  people: number;
-  live: boolean;
-  onClose(): void;
-}
-
-/** Made to be put on a projector, or held up on a phone. */
-export function BoardDialog({ title, code, people, live, onClose }: BoardProps) {
-  const link = classLink(code);
-  const { data, size } = encode(link, { border: 2 });
-  const path = data
-    .flatMap((row, y) => row.map((on, x) => (on ? `M${x} ${y}h1v1h-1z` : '')))
-    .join('');
-  return (
-    <Dialog title={title} look="board" onClose={onClose}>
-      <div className="board">
-        <p className="board-code">
-          {spoken(code)
-            .split(' ')
-            .map((part) => (
-              <span key={part}>{part} </span>
-            ))}
-        </p>
-        <svg viewBox={`0 0 ${size} ${size}`} role="img" aria-label={`QR code that opens ${link}`}>
-          <path d={path} shapeRendering="crispEdges" />
-        </svg>
-      </div>
-      <div className="board-how">
-        <p>
-          {live ? (
-            <>
-              Go to <b>{location.host}</b> and type the code, or scan the square.
-            </>
-          ) : (
-            'This class is over, so nobody can join it any more.'
-          )}
-        </p>
-        <p role="status">{people} joined</p>
-        <SendLink title={title} link={link} />
-      </div>
-    </Dialog>
-  );
-}
-
-// ---- The code of one note ----
+// ---- Your own code ----
 
 interface CodeProps {
-  code: string | undefined;
+  code: string | null;
   onCreate: Attempt;
   onTurnOff: Attempt;
   onClose(): void;
@@ -246,14 +143,14 @@ export function CodeDialog({ code, onCreate, onTurnOff, onClose }: CodeProps) {
 
   if (!code) {
     return (
-      <Dialog title="Open this note anywhere" onClose={onClose}>
+      <Dialog title="Your notes everywhere" onClose={onClose}>
         <div className="stack">
           <p>
-            You get four words that open this note, and only this note, on any phone or computer. No
-            account and no email.
+            You get one number for all your notes. Type it on any phone or computer, and they are all
+            there. No email and no password.
           </p>
           <button type="button" className="btn" autoFocus onClick={() => attempt(onCreate)}>
-            {busy ? 'Making the code…' : 'Get a code'}
+            {busy ? 'Making the code…' : 'Get my code'}
           </button>
           <p role="alert">{problem}</p>
         </div>
@@ -262,20 +159,26 @@ export function CodeDialog({ code, onCreate, onTurnOff, onClose }: CodeProps) {
   }
 
   return (
-    <Dialog title="This note’s code" onClose={onClose}>
+    <Dialog title="Your code" onClose={onClose}>
       <div className="stack">
         <p className="tag">{spoken(code)}</p>
-        <CopyButton className="btn btn-quiet" text={spoken(code)} label="Copy the code" />
+        <div className="scan">
+          <Square link={linkTo('note', code)} label="QR code that opens your notes" />
+          <p>
+            Scan this with your other phone, or type the number there. <b>Keep the number.</b> Nobody can
+            look it up for you.
+          </p>
+        </div>
+        <CopyButton className="chip" text={spoken(code)} label="Copy the code" />
         <p>
-          Type it into Nava on any phone or computer, and this note opens there. <b>Write it down.</b>{' '}
-          Nobody can look it up for you.
+          <b>Only for you.</b> Anyone who has this number can read, change and delete all your notes. To write
+          with others, start an organization. Don’t keep passwords or secrets in here.
         </p>
-        <p>Anyone who has the code can read this note and write in it.</p>
         {asking ? (
           <Ask label="Turn off the code">
             <p>
-              The saved copy is deleted, and the code stops working for everyone. The note itself stays
-              on this device.
+              Everything online is deleted, and the code stops working. Your notes stay on the devices they
+              are on now.
             </p>
             <div className="row">
               <button type="button" className="btn" onClick={() => attempt(onTurnOff)}>
@@ -297,16 +200,77 @@ export function CodeDialog({ code, onCreate, onTurnOff, onClose }: CodeProps) {
   );
 }
 
-// ---- All notes ----
+interface OpenMineProps {
+  code: string;
+  /** The code this device has now. */
+  now: string | null;
+  /** How many notes are on it. */
+  count: number;
+  onOpen(): void;
+  onClose(): void;
+}
 
-const dayFormat = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
-/** With only a few notes there is nothing to search. */
-const ENOUGH_TO_SEARCH = 5;
+/** Somebody types a code on a device that has notes already. Whose are they? */
+export function OpenMine({ code, now, count, onOpen, onClose }: OpenMineProps) {
+  const notes = count === 1 ? 'is 1 note' : `are ${count} notes`;
+  return (
+    <Dialog title={`Open ${spoken(code)}`} onClose={onClose}>
+      <div className="stack">
+        <p>
+          {now
+            ? `This device has the notes of ${spoken(now)}. They go away here, and stay safe behind that code.`
+            : `There ${notes} on this device already. If you go on, they are put together with the notes behind this code. Only do that when they are yours.`}
+        </p>
+        <button type="button" className="btn" autoFocus onClick={onOpen}>
+          {now ? 'Switch' : 'They’re mine, go on'}
+        </button>
+        <button type="button" className="link" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
+    </Dialog>
+  );
+}
 
-function ClearDevice({ notes, onClear }: { notes: Note[]; onClear: Attempt }) {
+// ---- The code of an organization ----
+
+/** Made to be put on a projector, or held up on a phone. */
+export function BoardDialog({ name, code, onClose }: { name: string; code: string; onClose(): void }) {
+  const link = linkTo('org', code);
+  return (
+    <Dialog title={name} look="board" onClose={onClose}>
+      <div className="board">
+        <div>
+          <p className="board-how">
+            Go to <b>{location.host}</b> and type
+          </p>
+          <p className="board-code">{spoken(code)}</p>
+          <Send
+            code={code}
+            link={link}
+            title={`${name} in Nava`}
+            text={`Join “${name}” in Nava. The code is ${spoken(code)}.`}
+          />
+          <p className="board-note">
+            Everyone with this code can read, change and delete all notes in here. <b>Keep the number.</b>{' '}
+            Nobody can look it up for you.
+          </p>
+        </div>
+        <figure>
+          <Square link={link} label="QR code that opens this organization" />
+          <figcaption>or scan this</figcaption>
+        </figure>
+      </div>
+    </Dialog>
+  );
+}
+
+// ---- A shared computer ----
+
+export function ClearDevice({ code, notes, onClear }: { code: string | null; notes: Note[]; onClear: Attempt }) {
   const [asking, setAsking] = useState(false);
   const { busy, problem, attempt } = useAttempt();
-  const lost = notes.filter((note) => !note.code && !note.deletedAt);
+  const lost = code ? [] : notes.filter((note) => !note.deletedAt);
   const names = lost.slice(0, 3).map((note) => `“${titleOf(note)}”`);
   if (lost.length > names.length) names.push(`${lost.length - names.length} more`);
 
@@ -322,12 +286,15 @@ function ClearDevice({ notes, onClear }: { notes: Note[]; onClear: Attempt }) {
   }
   return (
     <Ask label="Clear this device">
-      <p>All notes are removed from this device. The ones with a code open again with their code.</p>
+      <p>
+        All notes and organizations are removed from this device.{' '}
+        {code ? `Your code ${spoken(code)} brings your notes back, here or anywhere else.` : ''}
+      </p>
       {lost.length > 0 && (
         <p>
           <b>
-            {lost.length === 1 ? 'One note has no code and will be gone for good' : `${lost.length} notes have no code and will be gone for good`}
-            :
+            {lost.length === 1 ? 'You have no code, so one note' : `You have no code, so ${lost.length} notes`} will be gone for
+            good:
           </b>{' '}
           {names.join(', ')}.
         </p>
@@ -342,74 +309,5 @@ function ClearDevice({ notes, onClear }: { notes: Note[]; onClear: Attempt }) {
       </div>
       <p role="alert">{problem}</p>
     </Ask>
-  );
-}
-
-interface NotesProps {
-  notes: Note[];
-  openId: string;
-  onOpen(id: string): void;
-  onRestore(note: Note): void;
-  onCode(input: string): Promise<string | null>;
-  onClear: Attempt;
-  onClose(): void;
-}
-
-export function NotesDialog({ notes, openId, onOpen, onRestore, onCode, onClear, onClose }: NotesProps) {
-  const [search, setSearch] = useState('');
-  const wanted = search.trim().toLowerCase();
-  const matches = (note: Note) => `${titleOf(note)}\n${note.text}`.toLowerCase().includes(wanted);
-  const kept = notes.filter((note) => !note.deletedAt);
-  const found = kept.filter(matches);
-  const deleted = notes.filter((note) => note.deletedAt && matches(note));
-
-  return (
-    <Dialog title="All notes" look="side" onClose={onClose}>
-      {kept.length >= ENOUGH_TO_SEARCH && (
-        <div className="field">
-          <label htmlFor="search">Search</label>
-          <input
-            id="search"
-            type="search"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            autoComplete="off"
-          />
-        </div>
-      )}
-      {!found.length && <p>{kept.length ? 'No notes with those words.' : 'Your notes will be listed here.'}</p>}
-      <ul className="notes">
-        {found.map((note) => (
-          <li key={note.id}>
-            <button type="button" aria-current={note.id === openId} onClick={() => onOpen(note.id)}>
-              <b>{titleOf(note)}</b>
-              <time>{dayFormat.format(note.cls?.startedAt ?? note.edited)}</time>
-              <span>{previewOf(note)}</span>
-              <em>{note.code ? spoken(note.code) : 'Only on this device'}</em>
-            </button>
-          </li>
-        ))}
-      </ul>
-      {deleted.length > 0 && (
-        <details className="deleted">
-          <summary>Recently deleted ({deleted.length})</summary>
-          <p>Kept for {KEEP_DELETED / 86_400_000} days.</p>
-          <ul>
-            {deleted.map((note) => (
-              <li key={note.id}>
-                <b>{titleOf(note)}</b>
-                <button type="button" className="chip" onClick={() => onRestore(note)}>
-                  Bring back
-                </button>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-      <footer>
-        <CodeForm label="Open a note or a class with its code" onCode={onCode} />
-        {notes.length > 0 && <ClearDevice notes={notes} onClear={onClear} />}
-      </footer>
-    </Dialog>
   );
 }

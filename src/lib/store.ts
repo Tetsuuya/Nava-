@@ -1,6 +1,6 @@
-import { KEEP_DELETED, isPractice } from './note.ts';
+import { KEEP_DELETED } from './note.ts';
 import type { Note } from './note.ts';
-import { contentOf } from './saved.ts';
+import { baseOf } from './saved.ts';
 
 // Notes live on the device first. Each one has its own key, so two open tabs
 // cannot overwrite each other's notes.
@@ -17,8 +17,8 @@ const isExpired = (note: Note) =>
 function read(key: string): Note | null {
   try {
     const note = JSON.parse(localStorage.getItem(key) ?? 'null');
-    if (!note || typeof note.text !== 'string' || !Array.isArray(note.lines)) return null;
-    return { ...note, title: note.title ?? note.cls?.title ?? '' };
+    if (!note || typeof note.text !== 'string') return null;
+    return { ...note, title: note.title ?? '' };
   } catch {
     return null;
   }
@@ -53,8 +53,6 @@ window.addEventListener('storage', (event) => {
 
 function write(note: Note) {
   notes.set(note.id, note);
-  // The practice class is thrown away when you leave it.
-  if (isPractice(note)) return;
   try {
     localStorage.setItem(PREFIX + note.id, JSON.stringify(note));
     blocked = false;
@@ -75,12 +73,12 @@ export const store = {
   /** True when the browser refuses to keep anything, so the person has to be told. */
   isBlocked: () => blocked,
 
-  /** Saves a change the person made to what the note says. */
+  /** Saves a change the person made: to what it says, or deleting it. */
   edit(note: Note) {
     const was = notes.get(note.id);
     // Up to now this was the same as online. Remember it, to tell later who changed what.
-    const base = note.base ?? (was?.code ? contentOf(was) : undefined);
-    write({ ...note, base, edited: Math.max(Date.now(), note.edited + 1) });
+    const base = was && !was.dirty ? baseOf(was) : was?.base;
+    write({ ...note, base, dirty: true, edited: Math.max(Date.now(), note.edited + 1) });
     changed();
   },
   /** Saves something else about notes, or what came from online. */

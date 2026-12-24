@@ -1,47 +1,38 @@
 import { useId, useState } from 'react';
 import type { FormEvent } from 'react';
+import { useAttempt } from '../hooks.ts';
+import { goTo } from '../lib/attempt.ts';
 
-interface CodeFormProps {
-  label: string;
-  /** Resolves with a message when the code did not work. */
-  onCode(input: string): Promise<string | null>;
-}
-
-/** One field for both kinds of codes: a class and a note. */
-export function CodeForm({ label, onCode }: CodeFormProps) {
+/** One box for every code. It finds out by itself if it is for a note or an organization. */
+export function CodeForm({ label, action = 'Open' }: { label: string; action?: string }) {
   const id = useId();
   const [value, setValue] = useState('');
-  const [problem, setProblem] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, problem, attempt } = useAttempt();
 
-  async function submit(event: FormEvent) {
+  function submit(event: FormEvent) {
     event.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    setProblem(null);
-    const message = await onCode(value);
-    setProblem(message);
-    if (!message) setValue('');
-    setBusy(false);
+    attempt(async () => {
+      const message = await goTo(value);
+      if (!message) setValue('');
+      return message;
+    });
   }
 
   return (
-    <form className="code-form" onSubmit={submit}>
+    <form className="line-form" onSubmit={submit}>
       <label htmlFor={id}>{label}</label>
       <div>
         <input
           id={id}
           value={value}
           onChange={(event) => setValue(event.target.value)}
-          placeholder="mango river 417"
+          placeholder="4827 1936"
+          inputMode="numeric"
           autoComplete="off"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
           aria-describedby={`${id}-problem`}
           aria-invalid={!!problem}
         />
-        <button type="submit">{busy ? 'Opening…' : 'Open'}</button>
+        <button type="submit">{busy ? 'Opening…' : action}</button>
       </div>
       <p id={`${id}-problem`} role="alert">
         {problem}

@@ -1,58 +1,38 @@
+import { fromText, sameDoc } from './doc.ts';
+
 export const MINUTE = 60_000;
-export const CLASS_LENGTH = 12 * 60 * MINUTE;
 export const KEEP_DELETED = 30 * 24 * 60 * MINUTE;
-export const MISSED = 'Missed this';
-export const PRACTICE = 'practice';
 
-export interface LineMeta {
-  /** When the line was started. In a class this is the class's clock, not the device's. */
-  at: number;
-  /** A gap you marked, or a line you kept from someone else. Neither is shared back. */
-  kind?: 'missed' | 'room';
-  private?: true;
-  /** Which device wrote the line, once the note has a code. */
-  by?: string;
-}
-
-export interface ClassInfo {
-  code: string;
-  title: string;
-  startedAt: number;
-  /** Whether the class can see this person's lines. */
-  share: boolean;
-  left?: true;
-  /** Minute of the class → how many other people wrote something. */
-  counts: Record<number, number>;
-  /** How many people joined, this person included. */
-  people?: number;
-  /** People whose lines are hidden on this device. */
-  hidden?: string[];
-  /** Minute → lines this device has already shared. Stays on the device. */
-  posted?: Record<number, string[]>;
-}
-
-/** The part of a note that is the same on every device that has its code. */
+/** What a note says. */
 export interface Content {
   title: string;
+  /** The words in it, without how they look. */
   text: string;
-  /** One entry per line of `text`. */
-  lines: LineMeta[];
+  /** The whole of it: words, headings, tables. Missing in notes from before there was formatting. */
+  doc?: string;
+  /** Stays at the top of the list. */
+  pinned?: boolean;
 }
 
-export interface Note extends Content {
+/** What every list and every page needs to know about a note. */
+export interface AnyNote extends Content {
   id: string;
   created: number;
   edited: number;
-  cls?: ClassInfo;
+  /** In an organization: the ids of the people who wrote in it. */
+  by?: string[];
+}
+
+/** A note as it was, including whether it was deleted. */
+export type Base = Content & Pick<Note, 'deletedAt'>;
+
+/** One of your own notes. It lives on this device, and online too once you have a code. */
+export interface Note extends AnyNote {
   deletedAt?: number;
-  /** Four words that open this note, and only this note, on any device. */
-  code?: string;
-  /** What this device is called in `LineMeta.by`. */
-  me?: string;
-  /** What is saved online, for as long as this device has changes that are not. */
-  base?: Content;
-  /** Somebody turned the code off on another device. */
-  codeOff?: true;
+  /** Something about it is not online yet. */
+  dirty?: true;
+  /** What is online, for as long as this device has changes that are not. Missing for a new note. */
+  base?: Base;
 }
 
 export function newId(): string {
@@ -60,48 +40,36 @@ export function newId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export function blank(cls?: ClassInfo): Note {
+export function blank(): AnyNote {
   const now = Date.now();
-  return {
-    id: newId(),
-    title: cls?.title ?? '',
-    text: '',
-    lines: [{ at: now }],
-    created: now,
-    edited: now,
-    cls,
-  };
+  return { id: newId(), title: '', text: '', created: now, edited: now };
 }
 
-export const isPractice = (note: Note) => note.cls?.code === PRACTICE;
+export const docOf = (note: Content) => note.doc ?? fromText(note.text);
+export const contentOf = (note: Content): Content => ({
+  title: note.title,
+  text: note.text,
+  doc: docOf(note),
+  pinned: !!note.pinned,
+});
+export const sameContent = (a: Content, b: Content) =>
+  a.title === b.title && !a.pinned === !b.pinned && sameDoc(docOf(a), docOf(b));
+export const isEmpty = (note: Content) => !note.text.trim() && !note.title.trim();
 
-export const isEmpty = (note: Note) => !note.text.trim() && (!note.title.trim() || !!note.cls);
+/** The lines that say something, without the signs for lists and tables. */
+const filled = (note: Content) =>
+  note.text
+    .split('\n')
+    .map((line) => line.replace(/^\s*(- |\[[ x]\] )|\|/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
 
-export const minuteOf = (cls: ClassInfo, at: number) =>
-  Math.max(0, Math.floor((at - cls.startedAt) / MINUTE));
+export const titleOf = (note: Content) => note.title.trim() || filled(note)[0] || 'Empty note';
 
-export const minuteStart = (cls: ClassInfo, minute: number) => cls.startedAt + minute * MINUTE;
-
-const filled = (note: Note) => note.text.split('\n').filter((line) => line.trim());
-
-export const titleOf = (note: Note) => note.title.trim() || filled(note)[0]?.trim() || 'Empty note';
-
-export const previewOf = (note: Note) =>
+export const previewOf = (note: Content) =>
   filled(note)
     .slice(note.title.trim() ? 0 : 1)
     .join(' ')
     .slice(0, 140);
 
 /** The whole note as plain text, for copying and downloading. */
-export const plainText = (note: Note) => [note.title.trim(), note.text].filter(Boolean).join('\n\n');
-
-const clockFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-
-/** 10:41, without AM or PM: during a class it is obvious, and there is little room. */
-export const clock = (ms: number) =>
-  clockFormat
-    .formatToParts(ms)
-    .filter((part) => part.type !== 'dayPeriod')
-    .map((part) => part.value)
-    .join('')
-    .trim();
+export const plainText = (note: Content) => [note.title.trim(), note.text].filter(Boolean).join('\n\n');

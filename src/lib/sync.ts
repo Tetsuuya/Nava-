@@ -1,169 +1,279 @@
-import { newNoteCode } from './codes.ts';
-import { sameContent } from './merge.ts';
-import { newId } from './note.ts';
-import type { Content, Note } from './note.ts';
-import { contentOf, fromSaved, pack, readSaved, settle } from './saved.ts';
+import { newCode, readCode } from './codes.ts';
+import { isComposing, whenWordIsDone } from './composing.ts';
+import { KEEP_DELETED, isEmpty, sameContent } from './note.ts';
+import type { Note } from './note.ts';
+import { forgetOrgs, hasUnsent } from './org.ts';
+import { baseOf, fromSaved, pack, readSaved, settle } from './saved.ts';
 import type { Saved } from './saved.ts';
 import { lockFor, seal, unseal } from './secret.ts';
 import type { Lock } from './secret.ts';
 import { store } from './store.ts';
 
-// Keeps each note that has a code the same here and online. A note without a code
-// never leaves the device.
+// One code for one person. With it, all their notes are the same on every device: changes
+// go out after a short pause, and come in by themselves. Without a code nothing ever leaves
+// the device. The notes on the device always come first, so all of this can fail quietly.
 
-/** A change is sent after a short pause, and then not too often: every save costs a write. */
-const PAUSE = 3_000;
-const SAVE_GAP = 20_000;
-/** The note on screen can change on another device, so look at it now and then. */
-const LOOK_GAP = 60_000;
-/** For as long as somebody else is writing in the same note, go faster. */
-const COMPANY_GAP = 6_000;
-const COMPANY_LASTS = 3 * 60_000;
-const TRY_AGAIN = 60_000;
+/** Every save costs a write, so do not save too often. */
+const PAUSE = 1_500;
+const GAP = 5_000;
+/** For as long as the same note is changed on another device too, go faster. */
+const GAP_TOGETHER = 2_000;
+const TOGETHER_LASTS = 3 * 60_000;
+const TRY_AGAIN = 30_000;
+/** Only what changed since last time is fetched, and a little more, to be sure. */
+const OVERLAP = 10_000;
+const CODE = 'nava.me';
+const SEEN = 'nava.seen';
+const OFFLINE = 'You’re offline. Your notes are safe on this device.';
 
 const cloud = () => import('./cloud.ts');
-const locks = new Map<string, Promise<Lock>>();
-const running = new Map<string, Promise<void>>();
-const alarms = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>();
-const lastTime = new Map<string, number>();
-const company = new Map<string, number>();
-const problems = new Map<string, string>();
+const explain = (error: unknown) =>
+  cloud().then(
+    (online) => online.explain(error),
+    () => OFFLINE,
+  );
+
 const listeners = new Set<() => void>();
-let watched: string | null = null;
-
-// While a word is being put together (Japanese, or any Android keyboard) the text
-// box must be left alone, or the word is written twice.
-let composing = false;
-document.addEventListener('compositionstart', () => (composing = true));
-document.addEventListener('compositionend', () => (composing = false));
-
-class Busy extends Error {}
-
 const tell = () => listeners.forEach((listener) => listener());
-const isWaiting = (note: Note | undefined) => !!note?.code && !!note.base;
-const waiting = () => store.all().filter(isWaiting);
 
-function lockOf(code: string): Promise<Lock> {
-  const known = locks.get(code);
-  if (known) return known;
-  const lock = lockFor(code);
-  locks.set(code, lock);
-  lock.catch(() => locks.delete(code));
-  return lock;
+let code = remembered();
+let lock: Promise<Lock> | null = null;
+let connection: Promise<void> | null = null;
+let again: ReturnType<typeof setTimeout> | undefined;
+let stopWatching = () => {};
+/** What is wrong with the connection, and with single notes. */
+let trouble = '';
+const problems = new Map<string, string>();
+const sending = new Map<string, Promise<void>>();
+const timers = new Map<string, ReturnType<typeof setTimeout>>();
+const lastSent = new Map<string, number>();
+const company = new Map<string, number>();
+
+function remembered(): string | null {
+  try {
+    return readCode(localStorage.getItem(CODE) ?? '');
+  } catch {
+    return null;
+  }
+}
+function keep(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // Then the code has to be typed again next time.
+  }
+}
+const seen = () => {
+  try {
+    return Number(localStorage.getItem(SEEN)) || 0;
+  } catch {
+    return 0;
+  }
+};
+
+const waiting = () => store.all().filter((note) => note.dirty);
+
+/** Uses another code from now on, or none. The notes on the device stay as they are. */
+function switchTo(next: string | null) {
+  stopWatching();
+  stopWatching = () => {};
+  connection = lock = null;
+  clearTimeout(again);
+  timers.forEach(clearTimeout);
+  timers.clear();
+  problems.clear();
+  lastSent.clear();
+  trouble = '';
+  code = next;
+  tell();
 }
 
-/** Puts what is online into the note on this device. */
-function take(id: string, code: string, online: Saved, sent?: Content) {
+// ---- What comes in ----
+
+async function take(id: string, online: Saved, from: string) {
+  if (online.deletedAt && online.deletedAt < Date.now() - KEEP_DELETED) {
+    const [{ removeMyNote }, { id: me }] = await Promise.all([cloud(), lock!]);
+    removeMyNote(me, id).catch(() => undefined);
+    return;
+  }
+  if (isComposing()) await whenWordIsDone();
+  if (code !== from) return;
   const now = store.get(id);
-  if (now?.code !== code) return;
-  const next = settle(now, online, sent);
-  if (next.text !== now.text && composing) throw new Busy();
+  if (!now) {
+    store.put(fromSaved(id, online));
+    return;
+  }
+  // Older news about a note that was saved from here in the meantime.
+  if (!now.dirty && online.edited < now.edited) return;
+  const next = settle(now, online);
+  if (!sameContent(next, now)) company.set(id, Date.now());
   store.put(next);
 }
 
-async function trade(id: string) {
-  const note = store.get(id);
-  if (!note?.code) return;
-  const { code } = note;
-  const { changeNote, readNote } = await cloud();
-  const lock = await lockOf(code);
-  const open = async (sealed: Parameters<typeof unseal>[1]) => readSaved(await unseal(lock, sealed));
-
-  let found = true;
-  if (!isWaiting(store.get(id))) {
-    const sealed = await readNote(lock.id);
-    found = !!sealed;
-    if (sealed) {
-      const online = await open(sealed);
-      const now = store.get(id);
-      if (now && !now.base && !sameContent(contentOf(now), online)) company.set(id, Date.now());
-      take(id, code, online);
+/** Starts listening. Resolves when everything that is online is here. */
+function connect(): Promise<void> {
+  if (!code) return Promise.resolve();
+  const from = code;
+  connection ??= (async () => {
+    lock ??= lockFor(from);
+    const [{ readPerson, watchMyNotes }, key] = await Promise.all([cloud(), lock]);
+    const person = await readPerson(key.id);
+    if (code !== from) return;
+    if (!person) {
+      // Turned off on another device. The notes stay here.
+      keep(CODE, null);
+      keep(SEEN, null);
+      switchTo(null);
+      trouble = 'Your code was turned off. Your notes are only on this device now.';
+      tell();
+      return;
     }
-  } else {
-    let result: { online: Saved; sent: Content } | undefined;
-    found = await changeNote(lock.id, async (sealed) => {
-      const theirs = await open(sealed);
-      const now = store.get(id);
-      if (now?.code !== code) return null;
-      const sent = contentOf(now);
-      if (now.base && !sameContent(now.base, theirs)) company.set(id, Date.now());
-      const merged = settle(now, theirs);
-      if (merged.text !== now.text && composing) throw new Busy();
-      const online = pack(merged);
-      result = { online, sent };
-      return sameContent(online, theirs) ? null : seal(lock, online);
+    await new Promise<void>((done, failed) => {
+      let turn = Promise.resolve();
+      stopWatching = watchMyNotes(
+        key.id,
+        Math.max(0, seen() - OVERLAP),
+        (changes) => {
+          turn = turn
+            .then(async () => {
+              let last = seen();
+              for (const { id, sealed, saved } of changes) {
+                if (code !== from) return;
+                const online = await unseal(key, sealed)
+                  .then(readSaved)
+                  .catch(() => null);
+                if (online) await take(id, online, from);
+                last = Math.max(last, saved);
+              }
+              if (!store.isBlocked()) keep(SEEN, String(last));
+              done();
+            })
+            .catch(console.error);
+        },
+        failed,
+      );
     });
-    if (result) take(id, code, result.online, result.sent);
-  }
-
-  const now = store.get(id);
-  if (!found && now?.code === code) {
-    store.put({ ...now, code: undefined, base: undefined, codeOff: true });
-  }
+    trouble = '';
+    tell();
+  })().catch(async (error) => {
+    const words = await explain(error);
+    if (code === from) {
+      lost(words);
+    }
+    throw error;
+  });
+  return connection;
 }
 
-/** Sends and fetches one note. Rejects when that is not possible right now. */
-function run(id: string): Promise<void> {
-  const going = running.get(id);
+function lost(words: string) {
+  stopWatching();
+  connection = null;
+  trouble = words;
+  clearTimeout(again);
+  again = setTimeout(start, TRY_AGAIN);
+  tell();
+}
+
+function start() {
+  connect().then(
+    () => waiting().forEach((note) => schedule(note.id)),
+    () => undefined,
+  );
+}
+
+// ---- What goes out ----
+
+function send(id: string): Promise<void> {
+  const going = sending.get(id);
   if (going) return going;
-  clearTimeout(alarms.get(id)?.timer);
-  alarms.delete(id);
-  const job = trade(id)
+  clearTimeout(timers.get(id));
+  timers.delete(id);
+  const from = code;
+  const job = (async () => {
+    const sent = store.get(id);
+    if (!from || !sent?.dirty) return;
+    lock ??= lockFor(from);
+    const [{ changeMyNote }, key] = await Promise.all([cloud(), lock]);
+    let online: Saved | undefined;
+    await changeMyNote(key.id, id, async (sealed) => {
+      const theirs = sealed && readSaved(await unseal(key, sealed));
+      if (theirs && sent.base && !sameContent(sent.base, theirs)) company.set(id, Date.now());
+      online = pack(theirs ? settle(sent, theirs) : sent);
+      return seal(key, online);
+    });
+    if (isComposing()) await whenWordIsDone();
+    const now = store.get(id);
+    if (now && code === from) store.put(settle(now, online!, baseOf(sent)));
+  })()
     .then(
       () => {
         problems.delete(id);
       },
       async (error) => {
-        if (!(error instanceof Busy)) {
-          problems.set(id, await cloud().then(({ explain }) => explain(error), () => OFFLINE));
-        }
+        const words = await explain(error);
+        problems.set(id, words);
         throw error;
       },
     )
     .finally(() => {
-      running.delete(id);
-      lastTime.set(id, Date.now());
+      lastSent.set(id, Date.now());
+      sending.delete(id);
       schedule(id);
       tell();
     });
-  running.set(id, job);
+  sending.set(id, job);
   tell();
   return job;
 }
-
-const OFFLINE = 'You’re offline. Your notes are safe on this device.';
-const quietly = (id: string) => void run(id).catch(() => undefined);
+const quietly = (id: string) => void send(id).catch(() => undefined);
 
 function schedule(id: string) {
-  if (running.has(id)) return;
-  const note = store.get(id);
-  const last = lastTime.get(id) ?? 0;
-  const inCompany = Date.now() - (company.get(id) ?? 0) < COMPANY_LASTS;
-  let at = Infinity;
-  if (problems.has(id)) at = last + TRY_AGAIN;
-  else if (isWaiting(note)) {
-    at = Math.max(Date.now() + PAUSE, last + (inCompany ? COMPANY_GAP : SAVE_GAP));
-  } else if (note?.code && id === watched && document.visibilityState === 'visible') {
-    at = last + (inCompany ? COMPANY_GAP : LOOK_GAP);
-  }
-  const alarm = alarms.get(id);
-  if (at === Infinity || (alarm && alarm.at <= at)) return;
-  clearTimeout(alarm?.timer);
-  alarms.set(id, { at, timer: setTimeout(quietly, Math.max(0, at - Date.now()), id) });
+  if (!code || sending.has(id) || !store.get(id)?.dirty) return;
+  const isTogether = Date.now() - (company.get(id) ?? 0) < TOGETHER_LASTS;
+  const gap = problems.has(id) ? TRY_AGAIN : isTogether ? GAP_TOGETHER : GAP;
+  const wait = Math.max(PAUSE, (lastSent.get(id) ?? 0) + gap - Date.now());
+  clearTimeout(timers.get(id));
+  timers.set(id, setTimeout(quietly, wait, id));
 }
 
-const isStale = (id: string) => Date.now() - (lastTime.get(id) ?? 0) > PAUSE;
+/** Sends everything that is still only here, or fails. */
+async function sendAll() {
+  for (let tries = 0; tries < 3 && waiting().length; tries++) {
+    await Promise.all(waiting().map((note) => send(note.id)));
+  }
+  if (waiting().length) throw new Error('Some notes are not saved yet.');
+}
 
-store.subscribe(() => waiting().forEach((note) => schedule(note.id)));
+/** Notes that were only on this device belong to the code from now on. */
+const bringAlong = () =>
+  store.put(
+    ...store
+      .all()
+      .filter((note) => !isEmpty(note))
+      .map((note): Note => ({ ...note, dirty: true, base: undefined })),
+  );
+
+store.subscribe(() => {
+  for (const { id } of waiting()) if (!timers.has(id)) schedule(id);
+});
 document.addEventListener('visibilitychange', () => {
   // Leaving the page is the last good moment to send what is still here.
-  waiting().forEach((note) => quietly(note.id));
-  if (document.visibilityState === 'visible' && watched && isStale(watched)) quietly(watched);
+  if (code) waiting().forEach((note) => quietly(note.id));
 });
 window.addEventListener('online', () => {
-  new Set([...waiting().map((note) => note.id), ...problems.keys()]).forEach(quietly);
+  if (!code) return;
+  start();
+  waiting().forEach((note) => quietly(note.id));
 });
-waiting().forEach((note) => schedule(note.id));
+// Another tab got a code, or cleared the device.
+window.addEventListener('storage', (event) => {
+  if (event.key !== CODE && event.key !== null) return;
+  if (remembered() === code) return;
+  switchTo(remembered());
+  start();
+});
+start();
 
 export const sync = {
   subscribe(listener: () => void) {
@@ -175,71 +285,80 @@ export const sync = {
     };
   },
 
+  /** Your code, once you have one. */
+  code: () => code,
+  /** Something about the code that the person should know. */
+  trouble: () => trouble,
+
   /** How saving this note is going, in words. */
   words(id: string): string {
-    const note = store.get(id);
-    if (!note?.code) return '';
-    return problems.get(id) ?? (isWaiting(note) ? 'Saving…' : 'Saved');
+    if (!code) return '';
+    return problems.get(id) || trouble || (store.get(id)?.dirty ? 'Saving…' : 'Saved online');
   },
 
-  /** The note on screen. It is kept up to date with the other devices. */
-  watch(id: string | null) {
-    watched = id;
-    if (id && store.get(id)?.code && isStale(id)) quietly(id);
+  /** Makes your code, and puts everything on this device behind it. */
+  async create(): Promise<void> {
+    if (code) return;
+    const { addPerson } = await cloud();
+    let made: string;
+    let key: Lock;
+    do {
+      made = newCode();
+      key = await lockFor(made);
+    } while (!(await addPerson(key.id, await seal(key, {}))));
+    keep(SEEN, null);
+    keep(CODE, made);
+    switchTo(made);
+    bringAlong();
+    start();
+    await sendAll();
   },
 
-  /** Makes a code for one note and saves it there. */
-  async create(id: string): Promise<void> {
-    const note = store.get(id);
-    if (!note || note.code) return;
-    const code = newNoteCode();
-    const me = note.me ?? newId().slice(0, 8);
-    const [{ saveNote }, lock] = await Promise.all([cloud(), lockOf(code)]);
-    const online = pack({ ...note, me });
-    await saveNote(lock.id, await seal(lock, online));
-    lastTime.set(id, Date.now());
-    const now = store.get(id) ?? note;
-    store.put(settle({ ...now, code, me, codeOff: undefined }, online, contentOf({ ...note, me })));
-  },
-
-  /** Finds the note behind a code. Resolves with its id here, or null when there is none. */
-  async open(code: string): Promise<string | null> {
-    const known = store.all().find((note) => note.code === code);
-    if (known) {
-      if (known.deletedAt) store.put({ ...known, deletedAt: undefined });
-      quietly(known.id);
-      return known.id;
+  /**
+   * Opens all notes behind a code. What is on this device comes along. Resolves with false
+   * when nobody has that code. If this device has another code, leave that one first.
+   */
+  async open(wanted: string): Promise<boolean> {
+    if (wanted !== code) {
+      const [{ readPerson }, key] = await Promise.all([cloud(), lockFor(wanted)]);
+      if (!(await readPerson(key.id))) return false;
+      keep(SEEN, null);
+      keep(CODE, wanted);
+      switchTo(wanted);
+      bringAlong();
     }
-    const [{ readNote }, lock] = await Promise.all([cloud(), lockOf(code)]);
-    const sealed = await readNote(lock.id);
-    if (!sealed) return null;
-    const note = fromSaved(code, readSaved(await unseal(lock, sealed)));
-    lastTime.set(note.id, Date.now());
-    store.put(note);
-    return note.id;
+    await connect();
+    waiting().forEach((note) => schedule(note.id));
+    return true;
   },
 
-  /** Removes the online copy. The note stays on this device. */
-  async turnOff(id: string): Promise<void> {
-    const code = store.get(id)?.code;
+  /** Deletes everything online. The notes stay on this device. */
+  async turnOff(): Promise<void> {
     if (!code) return;
-    const [{ removeNote }, lock] = await Promise.all([cloud(), lockOf(code)]);
-    await running.get(id)?.catch(() => undefined);
-    await removeNote(lock.id);
-    const now = store.get(id);
-    if (now) store.put({ ...now, code: undefined, base: undefined });
-    problems.delete(id);
-    tell();
+    const [{ removePerson }, key] = await Promise.all([cloud(), lock ?? lockFor(code)]);
+    // What other devices wrote last should be here before it is gone there.
+    await connect();
+    await Promise.all([...sending.values()].map((job) => job.catch(() => undefined)));
+    await removePerson(key.id);
+    keep(SEEN, null);
+    keep(CODE, null);
+    switchTo(null);
+  },
+
+  /** Takes your notes off this device. They stay behind your code. */
+  async leave(): Promise<void> {
+    if (code) await sendAll();
+    keep(SEEN, null);
+    keep(CODE, null);
+    switchTo(null);
+    store.remove(...store.all().map((note) => note.id));
   },
 
   /** Saves what still has to be saved, then leaves nothing behind on this device. */
   async clear(): Promise<void> {
-    for (let tries = 0; tries < 3 && waiting().length; tries++) {
-      await Promise.all(waiting().map((note) => run(note.id)));
-    }
-    if (waiting().length) throw new Error('Some notes are not saved yet.');
-    store.remove(...store.all().map((note) => note.id));
-    locks.clear();
+    if (hasUnsent()) throw new Error('Some notes are not saved yet.');
+    await sync.leave();
+    forgetOrgs();
     await cloud()
       .then(({ forgetDevice }) => forgetDevice())
       .catch(() => undefined);
