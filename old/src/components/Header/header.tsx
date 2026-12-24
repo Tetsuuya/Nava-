@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import wordmarkIcon from '../../assets/wordmark.png';
-import { useNavigate } from 'react-router-dom';
+import Logo from '../Logo/logo';
+import { Link, useNavigate } from 'react-router-dom';
 import { doSignOut } from '../../firbase/auth';
 import { useAuth } from '../../context/authcontext';
 
@@ -10,7 +10,6 @@ const Header: React.FC = () => {
   const [signingOut, setSigningOut] = useState(false);
   const [showDropdown, setShowDropdown] = useState(false);
 
-  const handleiconClick = () => navigate('/');
   const handleLogout = async () => {
     try {
       setSigningOut(true);
@@ -49,17 +48,9 @@ const Header: React.FC = () => {
   return (
     <header className="bg-[#312E2E] p-4 sm:p-6 md:p-8 pl-4 sm:pl-8 md:pl-15 pr-4 sm:pr-8 md:pr-15">
       <div className="flex items-center justify-between">
-        <div className="flex items-center gap-1">
-          <img 
-            src={wordmarkIcon} 
-            alt="Nava Wordmark" 
-            className="h-16 sm:h-20 md:h-22 cursor-pointer" 
-            onClick={handleiconClick}
-          />
-          <h1 className="text-white text-2xl sm:text-4xl md:text-5xl font-bold cursor-pointer" onClick={handleiconClick}>
-            NAVA
-          </h1>
-        </div>
+        <Link to="/" aria-label="Nava, home" className="text-white rounded-sm focus-visible:outline-2 focus-visible:outline-offset-8">
+          <Logo className="h-10 sm:h-12 w-auto" />
+        </Link>
         
         <div className="flex items-center gap-3 sm:gap-4 md:gap-6">
           {userLoggedIn && (

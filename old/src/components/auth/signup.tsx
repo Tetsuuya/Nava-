@@ -4,7 +4,7 @@ import { doCreateUserWithEmailAndPassword, doSignInWithGoogle, doSignInWithGitHu
 import { db } from '../../firbase/firebase';
 import { setDoc, doc } from 'firebase/firestore';
 import SignLeftIllustration from '../../assets/signleftpic.png';
-import Wordmark from '../../assets/wordmark.png';
+import Logo from '../Logo/logo';
 import { motion } from 'framer-motion';
 
 const Signup: React.FC = () => {
@@ -88,7 +88,7 @@ const Signup: React.FC = () => {
           animate={{ x: 0, opacity: 1 }}
           transition={{ type: 'spring', stiffness: 120, damping: 18 }}
         >
-          <img src={Wordmark} alt="Nava" className="absolute right-6 top-6 h-8" />
+          <Logo className="absolute right-6 top-6 h-8 w-auto text-[#0f3d2e]" />
 
           <h2 className="text-3xl font-extrabold tracking-tight text-zinc-900 mb-6">Sign Up</h2>
 

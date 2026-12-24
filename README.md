@@ -1,69 +1,61 @@
-# React + TypeScript + Vite
+# Nava
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Notes for class. Everyone writes their own. When you miss something, press **Missed it** and see
+what the others wrote in that minute. Free, and nobody needs an account.
 
-Currently, two official plugins are available:
+- **A class** has a code like `mango river 417`. It is open for 12 hours after it starts.
+- **A note** can get its own code of four words. Whoever types those words opens that note, and only
+  that note, on any phone or computer.
+- A note without a code never leaves the device. A note with a code is encrypted on the device
+  before it is saved. The code is the key, so a lost code cannot be looked up.
+- Lines you share in a class can be read by anyone who has the class code, without your name.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+## Before classes and codes work online
 
-## Expanding the ESLint configuration
+Two steps in the [Firebase console](https://console.firebase.google.com), project `nava-ed64b`.
+**Keep this order.** Visitors get an anonymous sign-in, and under the old rules that might be enough
+to read other people's old notes.
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+1. Firestore Database → Rules: replace what is there with [firestore.rules](firestore.rules), then
+   press Publish.
+2. Authentication → Sign-in method → Anonymous: turn it on.
 
-```js
-export default tseslint.config([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+Nobody notices this sign-in. It gives each device an id, so that people can change or take back
+their own lines in a class, and nobody else's.
 
-      // Remove tseslint.configs.recommended and replace with this
-      ...tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      ...tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      ...tseslint.configs.stylisticTypeChecked,
+Writing notes works without any of this.
 
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+## Run it
+
+```
+npm install
+npm run dev
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+This uses the real Firebase project. To try things without touching it, run a local copy of Firebase
+next to it (needs Java 25 or newer), in two terminals:
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default tseslint.config([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
 ```
+npx firebase-tools emulators:start --project demo-nava
+npm run dev:local
+```
+
+Checks: `npm test`, `npm run lint`, `npm run build`.
+
+## What it costs
+
+Firebase's free plan allows 50,000 reads a day. One person in a class uses about 600 an hour, so
+that covers two or three one-hour classes of 30 people a day. After that, classes and codes stop
+until the next day. Notes on people's own devices keep working.
+
+## Where things are
+
+| | |
+|---|---|
+| `src/App.tsx` | The screen, and what each button does |
+| `src/components/` | The parts of the screen: your page, the room, the dialogs |
+| `src/useRoom.ts` | Being in a class: sharing lines, counting, asking what others wrote |
+| `src/lib/store.ts` | Notes on the device |
+| `src/lib/sync.ts` | Notes with a code: saving, opening, and two people writing at once |
+| `src/lib/cloud.ts` | Everything that talks to Firebase |
+| `old/` | The previous version, with accounts. Nothing uses it any more |
